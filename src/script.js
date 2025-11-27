@@ -2,6 +2,9 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { Timer } from 'three/addons/misc/Timer.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
 import CANNON from 'cannon'
 import GUI from 'lil-gui'
 
@@ -13,6 +16,45 @@ const scene = new THREE.Scene()
 scene.background = new THREE.Color('#050409')
 scene.fog = new THREE.Fog('rgba(121, 117, 135, 1)', 1, 60)
 const gui = new GUI()
+const targetAspect = 16 / 9
+const letterboxMinPx = 40
+const letterboxFrac = 0.12
+const letterboxTop = document.createElement('div')
+const letterboxBottom = document.createElement('div')
+const letterboxElements = [letterboxTop, letterboxBottom]
+letterboxElements.forEach((bar) =>
+{
+    bar.style.position = 'fixed'
+    bar.style.left = '0'
+    bar.style.width = '100%'
+    bar.style.height = '0px'
+    bar.style.background = 'rgba(0, 0, 0, 1)'
+    bar.style.pointerEvents = 'none'
+    bar.style.zIndex = '5'
+    bar.style.transition = 'height 0.6s ease'
+    document.body.appendChild(bar)
+})
+letterboxTop.style.top = '0'
+letterboxBottom.style.bottom = '0'
+let letterboxVisible = false
+
+const setLetterbox = (visible) =>
+{
+    letterboxVisible = visible
+    if(!visible)
+    {
+        letterboxTop.style.height = '0px'
+        letterboxBottom.style.height = '0px'
+        return
+    }
+
+    const computed = (window.innerHeight - window.innerWidth / targetAspect) * 0.5
+    const fallback = Math.max(letterboxMinPx, window.innerHeight * letterboxFrac)
+    const targetHeight = computed > 0 ? computed : fallback
+    const heightPx = `${targetHeight}px`
+    letterboxTop.style.height = heightPx
+    letterboxBottom.style.height = heightPx
+}
 
 // Music control (place audio file at /audio/bluevelvet.mp3)
 const music = new Audio('/audio/bluevelvet.mp3')
@@ -22,6 +64,10 @@ const musicParams = {
     play: async () =>
     {
         animationPlaying = true
+        setLetterbox(true)
+        autoCamera.enabled = true
+        controls.enabled = false
+        autoCamera.startTime = null
         if(modelAction)
         {
             modelAction.reset()
@@ -40,6 +86,9 @@ const musicParams = {
     pause: () =>
     {
         animationPlaying = false
+        setLetterbox(false)
+        autoCamera.enabled = cameraParams.cinematic
+        controls.enabled = !autoCamera.enabled
         if(modelAction)
         {
             modelAction.paused = true
@@ -67,7 +116,33 @@ const gltfLoader = new GLTFLoader()
 let mixer = null
 let modelAction = null
 let animationPlaying = false
-
+let playStartTime = null
+let lastAnimationPlaying = false
+const targetKeyBlue = new THREE.Color('rgb(15, 86, 251)')
+const keyStartColorA = new THREE.Color()
+const keyStartColorB = new THREE.Color()
+const autoCamera = {
+    enabled: false,
+    mode: 'shot1',
+    startTime: null
+}
+const shot1Config = {
+    startZ: 12,
+    startY: 3.2,
+    endOffsetZ: 10,
+    endY: 2.6,
+    duration: 12
+}
+const shot2Config = {
+    duration: 6,
+    offset: new THREE.Vector3(3.4, 3.2, 8)
+}
+const shot3Config = {
+    duration: 4,
+    offset: new THREE.Vector3(- 0.6, 2.8, - 3)
+}
+// const cameraShots = [ 'shot1', 'shot2', 'shot3' ]
+// const cameraShots = [ 'shot3' ]
 
 
 const textureLoader = new THREE.TextureLoader()
@@ -493,6 +568,81 @@ const updateCurtainMeshes = () =>
     })
 }
 
+const updateKeyLightColors = (elapsedTime) =>
+{
+    if(!animationPlaying || playStartTime === null) return
+
+    const fadeStart = 13
+    const fadeEnd = 16.5
+    const elapsedSincePlay = elapsedTime - playStartTime
+
+    if(elapsedSincePlay < fadeStart)
+    {
+        sideKeyLight.color.copy(keyStartColorA)
+        sideKeyBLight.color.copy(keyStartColorB)
+        return
+    }
+
+    if(elapsedSincePlay < fadeEnd)
+    {
+        const t = (elapsedSincePlay - fadeStart) / (fadeEnd - fadeStart)
+        sideKeyLight.color.copy(keyStartColorA).lerp(targetKeyBlue, t)
+        sideKeyBLight.color.copy(keyStartColorB).lerp(targetKeyBlue, t)
+        return
+    }
+
+    sideKeyLight.color.copy(targetKeyBlue)
+    sideKeyBLight.color.copy(targetKeyBlue)
+}
+
+const updateCameraShot = (elapsedTime) =>
+{
+    if(!autoCamera.enabled) return
+    if(autoCamera.startTime === null) autoCamera.startTime = elapsedTime
+
+    const focusX = 0
+    const focusY = 1.6
+    const focusZ = stageGroup.position.z
+
+    const totalDuration = shot1Config.duration + shot2Config.duration + shot3Config.duration
+    const localTime = (elapsedTime - autoCamera.startTime) % totalDuration
+
+    if(localTime < shot1Config.duration)
+    {
+        const startPos = new THREE.Vector3(0, shot1Config.startY, shot1Config.startZ)
+        const endPos = new THREE.Vector3(0, shot1Config.endY, focusZ + shot1Config.endOffsetZ)
+
+        const tNorm = localTime / shot1Config.duration
+        const progress = 0.5 - 0.5 * Math.cos(tNorm * Math.PI * 2) // ping-pong ease
+
+        camera.position.copy(startPos).lerp(endPos, progress)
+        camera.lookAt(focusX, focusY, focusZ)
+    }
+    else if(localTime < shot1Config.duration + shot2Config.duration)
+    {
+        const shot2Pos = new THREE.Vector3(
+            shot2Config.offset.x,
+            shot2Config.offset.y,
+            focusZ + shot2Config.offset.z
+        )
+        camera.position.copy(shot2Pos)
+        camera.lookAt(focusX, focusY, focusZ)
+    }
+    else
+    {
+        const shot3Pos = new THREE.Vector3(
+            shot3Config.offset.x,
+            shot3Config.offset.y,
+            focusZ + shot3Config.offset.z
+        )
+        camera.position.copy(shot3Pos)
+        camera.lookAt(focusX, focusY, focusZ)
+    }
+
+    camera.updateMatrixWorld()
+   
+}
+
 const leftCurtain = new THREE.Mesh(
     createCurtainGeometry(3.8, 4.3, { foldFrequency: 7, foldAmplitude: 0.16, sagAmplitude: 0.75, widthSegments: 30, heightSegments: 36 }),
     curtainMaterial
@@ -534,15 +684,10 @@ gltfLoader.load(
         {
             mixer = new THREE.AnimationMixer(model)
             modelAction = mixer.clipAction(gltf.animations[0])
-            modelAction.loop = THREE.LoopOnce
-            modelAction.clampWhenFinished = true
+            modelAction.setLoop(THREE.LoopPingPong, Infinity)
+            modelAction.clampWhenFinished = false
             modelAction.paused = true
             modelAction.play()
-            modelAction.addEventListener('finished', () =>
-            {
-                animationPlaying = false
-                modelAction.paused = true
-            })
         }
     },
     undefined,
@@ -620,11 +765,14 @@ stageMeshes.forEach((mesh) =>
 /**
  * Lights
  */
-const ambientLight = new THREE.AmbientLight('#432b30', 0.6)
+const ambientLight = new THREE.AmbientLight('#432b30', 2)
 scene.add(ambientLight)
 
-const hemiLight = new THREE.HemisphereLight('#f1d7b3', '#050505', 0.35)
+const hemiLight = new THREE.HemisphereLight('#f1d7b3', '#050505',2)
 scene.add(hemiLight)
+const lightFolder = gui.addFolder('Lights')
+lightFolder.add(ambientLight, 'intensity').min(0).max(20).step(0.01).name('ambientIntensity')
+lightFolder.add(hemiLight, 'intensity').min(0).max(20).step(0.01).name('hemiIntensity')
 
 const stageFocusY = stageSurfaceY + 0.5
 const stageFocusZ = stageGroup.position.z - 0.8
@@ -639,6 +787,7 @@ const leftTarget = new THREE.Object3D()
 leftTarget.position.set(- 1.1, stageFocusY, stageFocusZ)
 scene.add(leftTarget)
 spotLightLeft.target = leftTarget
+lightFolder.add(spotLightLeft, 'intensity').min(0).max(60).step(0.1).name('spotLIntensity')
 
 const spotLightRight = new THREE.SpotLight('#ffdcb0', 14, 30, Math.PI * 0.3, 0.35)
 spotLightRight.position.set(4.5, 7, 3.2)
@@ -650,8 +799,9 @@ const rightTarget = new THREE.Object3D()
 rightTarget.position.set(1.1, stageFocusY, stageFocusZ)
 scene.add(rightTarget)
 spotLightRight.target = rightTarget
+lightFolder.add(spotLightRight, 'intensity').min(0).max(60).step(0.1).name('spotRIntensity')
 
-const centerSpot = new THREE.SpotLight('#fff1d6', 10, 25, Math.PI * 0.28, 0.4)
+const centerSpot = new THREE.SpotLight('#fff1d6', 10, 25, Math.PI * 0.28, 40)
 centerSpot.position.set(0, 7.5, 1.5)
 centerSpot.castShadow = true
 centerSpot.shadow.mapSize.set(1024, 1024)
@@ -661,6 +811,7 @@ const centerTarget = new THREE.Object3D()
 centerTarget.position.set(0, stageFocusY, stageGroup.position.z - 0.2)
 scene.add(centerTarget)
 centerSpot.target = centerTarget
+lightFolder.add(centerSpot, 'intensity').min(0).max(100).step(0.1).name('centerIntensity')
 
 const sideKeyTarget = new THREE.Object3D()
 sideKeyTarget.position.set(0, stageSurfaceY + 1, stageGroup.position.z)
@@ -673,7 +824,7 @@ scene.add(sideKeyTarget)
 
 //KeyLight A
 const keyLightAColor = 'rgba(255, 255, 255, 1)'
-const sideKeyLight = new THREE.SpotLight(keyLightAColor, 14, 20, Math.PI * 0.3, 0.35)
+const sideKeyLight = new THREE.SpotLight(keyLightAColor, 30, 20, Math.PI * 0.3, 0.35)
 sideKeyLight.position.set(-2.4, 3.6, 0.8)
 sideKeyLight.castShadow = true
 sideKeyLight.shadow.mapSize.set(1024, 1024)
@@ -682,6 +833,7 @@ sideKeyLight.shadow.camera.updateProjectionMatrix()
 sideKeyLight.target = sideKeyTarget
 scene.add(sideKeyLight)
 const sideKeyCameraHelper = new THREE.CameraHelper(sideKeyLight.shadow.camera)
+sideKeyCameraHelper.visible = false
 scene.add(sideKeyCameraHelper)
 const sideKeyFolder = gui.addFolder('Side Key Light')
 const sideKeyParams = { color: keyLightAColor}
@@ -716,6 +868,7 @@ sideKeyBLight.shadow.camera.updateProjectionMatrix()
 sideKeyBLight.target = sideKeyTarget
 scene.add(sideKeyBLight)
 const sideKeyBCameraHelper = new THREE.CameraHelper(sideKeyBLight.shadow.camera)
+sideKeyBCameraHelper.visible = false
 scene.add(sideKeyBCameraHelper)
 const sideKeyBFolder = gui.addFolder('Side Key B Light')
 const sideKeyBParams = { color: keyLightBColor}
@@ -732,6 +885,9 @@ sideKeyBFolder.add(sideKeyBLight.position, 'x').min(- 8).max(8).step(0.1)
 sideKeyBFolder.add(sideKeyBLight.position, 'y').min(0).max(10).step(0.1)
 sideKeyBFolder.add(sideKeyBLight.position, 'z').min(- 6).max(6).step(0.1)
 sideKeyBFolder.add(sideKeyBCameraHelper, 'visible').name('shadow cam helper')
+
+keyStartColorA.copy(sideKeyLight.color)
+keyStartColorB.copy(sideKeyBLight.color)
 
 
 
@@ -763,21 +919,33 @@ window.addEventListener('resize', () =>
 
     renderer.setSize(sizes.width, sizes.height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    effectComposer.setSize(sizes.width, sizes.height)
+    effectComposer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    if(letterboxVisible)
+    {
+        setLetterbox(true)
+    }
 })
 
 /**
  * Camera
  */
 const camera = new THREE.PerspectiveCamera(70, sizes.width / sizes.height, 0.1, 100)
-camera.position.set(7, 4.5, 9)
+camera.position.set(0, 3.2, 10)
 scene.add(camera)
-const cameraHelper = new THREE.CameraHelper(camera)
-scene.add(cameraHelper)
-gui.add(cameraHelper, 'visible').name('camera helper')
+
+
+const cameraParams = { cinematic: false }
+gui.add(cameraParams, 'cinematic').name('Camera Cinematic').onChange((value) =>
+{
+    autoCamera.enabled = value
+    controls.enabled = !value
+    autoCamera.startTime = null
+})
 
 const controls = new OrbitControls(camera, canvas)
 controls.enableDamping = true
-controls.target.set(0, 1.2, stageGroup.position.z - 0.2)
+controls.target.set(0, 1.6, stageGroup.position.z)
 controls.update()
 
 /**
@@ -793,6 +961,52 @@ renderer.shadowMap.enabled = true
 renderer.shadowMap.type = THREE.PCFSoftShadowMap
 renderer.outputColorSpace = THREE.SRGBColorSpace
 
+const effectComposer = new EffectComposer(renderer)
+effectComposer.setSize(sizes.width, sizes.height)
+effectComposer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+const renderPass = new RenderPass(scene, camera)
+effectComposer.addPass(renderPass)
+
+const GrainShader = {
+    uniforms:
+    {
+        tDiffuse: { value: null },
+        uTime: { value: 0 },
+        uAmount: { value: 0.04 }
+    },
+    vertexShader: `
+        varying vec2 vUv;
+        void main()
+        {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+    `,
+    fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform float uTime;
+        uniform float uAmount;
+        varying vec2 vUv;
+
+        // Simple pseudo-random
+        float random(vec2 co)
+        {
+            return fract(sin(dot(co.xy ,vec2(12.9898,78.233)) + uTime * 1.318) * 43758.5453);
+        }
+
+        void main()
+        {
+            vec4 baseColor = texture2D(tDiffuse, vUv);
+            float grain = random(vUv);
+            baseColor.rgb += (grain - 0.5) * uAmount;
+            gl_FragColor = baseColor;
+        }
+    `
+}
+const grainPass = new ShaderPass(GrainShader)
+effectComposer.addPass(grainPass)
+gui.add(grainPass.material.uniforms.uAmount, 'value').min(0).max(0.2).step(0.001).name('grain amount')
+
 /**
  * Animate
  */
@@ -805,6 +1019,14 @@ const tick = () =>
     const deltaTime = timer.getDelta()
     const elapsedTime = timer.getElapsed()
 
+    if(animationPlaying && !lastAnimationPlaying)
+    {
+        playStartTime = elapsedTime
+        keyStartColorA.copy(sideKeyLight.color)
+        keyStartColorB.copy(sideKeyBLight.color)
+    }
+    lastAnimationPlaying = animationPlaying
+
     applyCurtainWind(elapsedTime)
     enforceCurtainAnchors()
     world.step(fixedPhysicsTimeStep, deltaTime, 3)
@@ -813,6 +1035,8 @@ const tick = () =>
     {
         mixer.update(deltaTime)
     }
+    updateKeyLightColors(elapsedTime)
+    grainPass.material.uniforms.uTime.value = elapsedTime
 
     const sway = Math.sin(elapsedTime * 0.4) * 0.4
     leftTarget.position.x = - 1.1 + sway * 0.15
@@ -824,8 +1048,17 @@ const tick = () =>
         mesh.rotation.z = Math.sin(elapsedTime * 0.15 + index) * 0.03
     })
 
-    controls.update()
-    renderer.render(scene, camera)
+    if(autoCamera.enabled)
+    {
+        controls.enabled = false
+        updateCameraShot(elapsedTime)
+    }
+    else
+    {
+        controls.update()
+    }
+
+    effectComposer.render()
     window.requestAnimationFrame(tick)
 }
 
